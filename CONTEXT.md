@@ -397,7 +397,7 @@ _Avoid_: 定时暴力刷新, 页面重载, 状态脱节
 _Avoid_: 配置文件, 设置表, 参数库, 账号配置库
 
 **静默探测恢复 (Silent Probe Recovery)**:
-账号进入防互踢避让状态后，在冷却周期到达时发起轻量只读探测并在确认玩家下线后自动恢复托管的自愈机制。
+账号进入防互踢避让状态后，由独立于单个账号工作协程之外的全局常驻调度器持续巡检已持久化的探测到期时间（`evade_probe_at`，默认冷却 60 分钟），在冷却到达时自动解除避让并恢复托管；服务重启或全员避让期间均保持活跃，彻底杜绝全员挂起死锁。
 _Avoid_: 自动恢复, 超时重试, 静默探测, 探活
 
 **中央服务代理模式 (Central Daemon Proxy)**:
@@ -484,8 +484,8 @@ _Avoid_: 字符串强依赖, 名称白名单, 漏开礼包, 格式误判
 家园与仙树收益集合，涵盖仙府药园内的摇钱树与仙令树每日采摘 (Mod 13 Act 12~20)，以及蟠桃园仙树摘桃与猴王挑战 (Mod 40)，在长连接建立后即刻发起首轮收割并在常驻巡检中周期维护。
 _Avoid_: 摇钱遗漏, 仙桃遗漏, 延迟3分钟, 偷桃延误
 
-**玩家自登零容忍避让 (Human-First Zero-Tolerance Evade)**:
-已建立通信的长连接在捕获到服务端切断 (EOF/Reset) 时立即判定为玩家在微端/网页端自登顶号，瞬间强杀连接并关停托管退出重试循环，服从玩家端内最高操作特权，彻底消除反向顶号与互踢死循环。
+**单号避让与多号闪断分流 (Single-Account Evade vs. Cluster EOF Backoff)**:
+活跃长连接若收到明确异地登录协议通知 (`Mod 100 Act 22`)，一律立即避让让位；若仅收到纯 TCP EOF/Reset 断开，单账号断开仍按玩家自登零容忍避让（并由持久化全局静默探测 60 分钟后恢复），而多账号在 15 秒滑动窗口内同时（≥2 个启用账号）发生纯 EOF 则判定为区服维护或网络闪断，自动将窗口内首个已误避让账号回滚并全部切入指数退避自愈重连。
 _Avoid_: 顶号重连, 抢线互踢, 断线死循环, 踢下玩家
 
 **背包免排自理 (Non-sorting Inventory Pipeline)**:
@@ -506,6 +506,10 @@ _Avoid_: 纯后台无头进程, 裸脚本后台常驻, 双进程并立
 在 GitHub Actions 发版流水线中，通过单一构建流水线同时向 GitHub Packages (`ghcr.io`) 与境内阿里云容器镜像服务 (`registry.cn-chengdu.aliyuncs.com`) 双向推送多架构容器镜像的分发规约。
 _Avoid_: 单一镜像源, 手动构建上传, 国内海外源不一致
 
-**无感滚动更新 (Zero-Downtime Rollout)**:
-基于宿主机 `/data/sxd-bot/update.sh` 与 Docker Compose 编排，实现镜像拉取、依赖卷保留、容器轻量重构与旧缓存镜像清理（prune）的秒级自动化更新管线。
-_Avoid_: 手动停止删除容器, 全量重置数据目录, 数据卷丢失
+**服务生命周期管理 (Service Lifecycle Management)**:
+基于宿主机 `/data/sxd-bot/service.sh` 与 Docker Compose 编排的统一运维入口，提供 `start`、`stop`、`restart`、`update`、`pull`、`status`、`logs`、`health`、`backup` 子命令；其中 `update` 依次完成 SQLite WAL checkpoint 数据备份、镜像拉取、容器重建、健康检查轮询及悬空旧镜像清理（prune）。
+_Avoid_: 手动停止删除容器, 全量重置数据目录, 数据卷丢失, 散落一次性更新脚本
+
+**正式版自动部署 (Release-Gated Auto Deploy)**:
+在 GitHub Actions `release.yml` 的 `publish-docker` 双仓库镜像推送成功后，仅面向非预发布正式版（`is_prerelease != 'true'`）触发 `deploy-server` 任务，通过原生 OpenSSH 零第三方依赖连接生产宿主机执行 `service.sh update`，确保预发布测试标签不误更线上服务。
+_Avoid_: 预发布直更生产, 镜像未推先部署, 第三方未知 SSH Action

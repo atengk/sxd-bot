@@ -157,7 +157,7 @@ sxd_bot/
 ├── scripts/
 │   ├── commit.sh               # Conventional Commits 规范提交助手
 │   ├── release.sh              # 统合发版防呆与版本自增脚本
-│   └── update.sh               # 生产服务器一键滚动更新脚本
+│   └── service.sh              # 生产服务器全生命周期管理脚本 (启停/更新/备份/探活)
 ├── Dockerfile                  # 生产级 Python 3.11-slim 极简多阶段构建
 ├── docker-compose.yml          # 生产部署编排定义
 ├── pyproject.toml              # 标准 Python 项目与工具链元数据
@@ -178,6 +178,7 @@ sxd_bot/
 - [ADR 0021: 真实 Socket 引擎与一体化双主题控制台设计](./docs/adr/0021-real-socket-engine-and-cohesive-dual-theme-redesign.md)
 - [ADR 0022: 常驻自愈守护引擎与多租户存储隔离](./docs/adr/0022-continuous-autonomous-daemon-and-storage-isolation.md)
 - [ADR 0034: 工业级开源模版集成、容器化与生产服务器部署架构](./docs/adr/0034-oss-template-integration-containerization-and-server-deployment.md)
+- [ADR 0038: 服务生命周期管理脚本重构与正式版自动部署](./docs/adr/0038-service-lifecycle-script-and-auto-deploy.md)
 
 ---
 
