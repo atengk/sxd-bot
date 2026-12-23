@@ -11,7 +11,7 @@
 import json
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from core.context import GameContext
 from core.events import EventBus
@@ -105,11 +105,13 @@ class SqliteStorageSubscriber:
         player_db: PlayerDatabase,
         player_id: int = 0,
         context: Optional[GameContext] = None,
+        egress_trace_provider: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     ) -> None:
         self.worker = worker
         self.player_db = player_db
         self.player_id = player_id or player_db.player_id
         self.context = context
+        self._egress_trace_provider = egress_trace_provider
 
     def attach_to_event_bus(self, event_bus: EventBus) -> None:
         """挂载订阅器至目标事件总线
@@ -263,21 +265,27 @@ class SqliteStorageSubscriber:
                         self.worker.submit_asset_transaction(tx_ingot)
                         logger.info("切面记录元宝收支流水: %+d (余额 %d, 来源: %s)", ingot_diff, new_ingots, reason)
 
-                        # 双轨审计事后差额轨迹: 任何元宝消耗 (ingot_diff < 0) 强制记入 tb_audit_log
+                        # 双轨审计事后差额轨迹: 任何元宝消耗 (ingot_diff < 0) 强制记入 tb_audit_log 并附带最近出站封包
                         if ingot_diff < 0:
+                            details: Dict[str, Any] = {
+                                "stage": "post_egress_delta",
+                                "delta": ingot_diff,
+                                "previous_balance": current.ingots,
+                                "current_balance": new_ingots,
+                                "reason": reason,
+                                "active_task": task_key,
+                            }
+                            if self._egress_trace_provider is not None:
+                                try:
+                                    details["recent_egress"] = self._egress_trace_provider()
+                                except Exception:
+                                    pass
                             self.record_hazardous_audit(
                                 module_id=mod,
                                 action_id=act,
                                 action_name=f"[元宝消耗] {reason}",
                                 allow_ingot=False,
-                                details={
-                                    "stage": "post_egress_delta",
-                                    "delta": ingot_diff,
-                                    "previous_balance": current.ingots,
-                                    "current_balance": new_ingots,
-                                    "reason": reason,
-                                    "active_task": task_key,
-                                },
+                                details=details,
                             )
                     current.ingots = new_ingots
                     changed = True

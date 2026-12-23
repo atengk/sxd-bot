@@ -22,7 +22,7 @@ from core.events import EventBus
 from core.security import IngotFirewall, IngotSecurityException
 from network.client import SXDClient
 from protocol.builder import PacketBuilder
-from protocol.packet import BasePacket
+from protocol.packet import BasePacket, ByteArrayWriter
 from storage.player_db import PlayerDatabase, PlayerProfileRecord
 from storage.subscriber import SqliteStorageSubscriber
 from storage.worker import StorageWorker
@@ -82,15 +82,25 @@ class TestIngotFirewall(unittest.TestCase):
         self.assertIn("元宝上香", action)
 
     def test_conditional_feed_pet(self) -> None:
-        """测试神龙培养 feed_type=0 (铜钱) 放行，非 0 阻断"""
+        """测试神龙培养 (Mod 48 Act 2) 默认全阻断，且 Farm.harvest_new (Mod 13 Act 25) 正常放行"""
         pkt_free = PacketBuilder(mod=48, act=2).write_uint8(0).build()
-        is_safe, _, _ = IngotFirewall.check_egress(pkt_free, allow_ingot=False)
-        self.assertTrue(is_safe)
+        is_safe, action, _ = IngotFirewall.check_egress(pkt_free, allow_ingot=False)
+        self.assertFalse(is_safe)
+        self.assertIn("神龙培养", action)
 
         pkt_ingot = PacketBuilder(mod=48, act=2).write_uint8(1).build()
         is_safe, action, _ = IngotFirewall.check_egress(pkt_ingot, allow_ingot=False)
         self.assertFalse(is_safe)
-        self.assertIn("神龙元宝培养", action)
+        self.assertIn("神龙培养", action)
+
+        # 显式授权 allow_ingot=True 可放行
+        is_safe_allowed, _, _ = IngotFirewall.check_egress(pkt_free, allow_ingot=True)
+        self.assertTrue(is_safe_allowed)
+
+        # Mod 13 Act 25 为 Farm.harvest_new（非元宝招财），必须正常放行
+        pkt_harvest_new = PacketBuilder(mod=13, act=25).write_int32(1).build()
+        is_safe_h, _, _ = IngotFirewall.check_egress(pkt_harvest_new, allow_ingot=False)
+        self.assertTrue(is_safe_h)
 
     def test_conditional_world_boss_inspire(self) -> None:
         """测试世界Boss阅历鼓舞 (type=1) 放行，元宝鼓舞阻断"""
@@ -304,9 +314,10 @@ class TestDualTrackAuditStorageIntegration(unittest.TestCase):
 
         # 验证发送的协议动作列表，确保绝不包含 (40, 6)
         self.assertNotIn((40, 6), sent_mod_acts)
-        # 验证包含 (40, 3), (40, 4), (40, 5), (48, 2)
-        expected_subset = {(40, 3), (40, 4), (40, 5), (48, 2)}
+        # 验证包含 (40, 3), (40, 4), (40, 5)，且默认零元宝保守跳过 (48, 2) 神龙培养
+        expected_subset = {(40, 3), (40, 4), (40, 5)}
         self.assertTrue(expected_subset.issubset(set(sent_mod_acts)))
+        self.assertNotIn((48, 2), sent_mod_acts)
 
 
 if __name__ == "__main__":

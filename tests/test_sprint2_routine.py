@@ -218,7 +218,10 @@ class TestSprint2Routine(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, TaskStatus.SUCCESS)
         self.assertEqual(result.data["peaches"], 1)
         self.assertEqual(result.data["exp"], 10000000)
-        self.assertTrue(result.data["pet_fed"])
+        # 默认按零元宝保守策略跳过神龙培养 (Mod 48 Act 2)
+        self.assertFalse(result.data["pet_fed"])
+        sent_mods_acts = [(c.args[0].mod, c.args[0].act) for c in self.client.request.call_args_list]
+        self.assertNotIn((48, 2), sent_mods_acts)
 
     # ==================== 4. 喜从天降与通商 (Mod 757: Traders) 测试 ====================
 

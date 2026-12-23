@@ -12,7 +12,7 @@ import asyncio
 import logging
 import os
 import time
-from typing import Dict, Any, Optional, List, Callable
+from typing import Dict, Any, Optional, List, Callable, Tuple
 
 from core.context import GameContext
 from core.config import AccountConfig
@@ -131,6 +131,13 @@ ROUTINE_TASK_BUILDERS: Dict[str, Callable[[], Any]] = {
 }
 
 
+DEFAULT_PROBE_DELAY_SEC = 3600.0
+SILENT_PROBE_INTERVAL_SEC = 15.0
+CLUSTER_EOF_WINDOW_SEC = 15.0
+PATROL_INTERVAL_SEC = 1800.0
+TELEMETRY_INTERVAL_SEC = 180.0
+
+
 class AccountSessionManager:
     """账号长连接会话与防互踢避让状态机中心
 
@@ -158,6 +165,10 @@ class AccountSessionManager:
         self._subscribers: Dict[str, SqliteStorageSubscriber] = {}
         self._hosting_tasks: Dict[str, asyncio.Task] = {}
         self._account_locks: Dict[str, asyncio.Lock] = {}
+        # 全局独立静默探测调度协程，避免全员避让时所有 worker 退出导致永不重连
+        self._probe_task: Optional[asyncio.Task] = None
+        # 记录滑动窗口内的活跃态纯 EOF 事件: (timestamp, alias, triggered_eof_evade)
+        self._recent_eofs: List[Tuple[float, str, bool]] = []
 
     def get_worker(self, alias: str) -> Optional[StorageWorker]:
         """获取指定账号绑定的专属后台写盘 Worker 实例"""
@@ -254,12 +265,12 @@ class AccountSessionManager:
         else:
             conn_status = "disconnected"
 
-        evade_reason = session.get("evade_reason")
+        evade_reason = acc.evade_reason or session.get("evade_reason", "")
         if not evade_reason and acc.evade_state == "evading":
             evade_reason = "微端登录让位"
-        evade_probe_at = session.get("evade_probe_at", 0.0)
+        evade_probe_at = acc.evade_probe_at or session.get("evade_probe_at", 0.0)
         if not evade_probe_at and acc.evade_state == "evading":
-            evade_probe_at = acc.evade_since + 3600.0
+            evade_probe_at = acc.evade_since + DEFAULT_PROBE_DELAY_SEC
 
         return {
             "connection_status": conn_status,
@@ -405,6 +416,7 @@ class AccountSessionManager:
             loop = asyncio.get_running_loop()
             task = loop.create_task(self._hosting_worker(alias))
             self._hosting_tasks[alias] = task
+            self.ensure_probe_scheduler()
         except RuntimeError:
             pass
 
@@ -419,18 +431,69 @@ class AccountSessionManager:
         logger.info("[%s] 长连接托管已启动 (正在连入游戏网关...)", alias)
         return True
 
+    def ensure_probe_scheduler(self) -> None:
+        """确保全局独立的静默探测恢复协程正在运行（全员避让或服务重启后依然生效）"""
+        if self._probe_task is not None and not self._probe_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            self._probe_task = loop.create_task(self._silent_probe_loop())
+        except RuntimeError:
+            pass
+
+    async def _silent_probe_loop(self) -> None:
+        """全局静默探测定时轮询循环"""
+        logger.info("全局静默探测恢复调度器已启动 (轮询周期: %.0fs)", SILENT_PROBE_INTERVAL_SEC)
+        try:
+            while True:
+                try:
+                    self.check_silent_probes()
+                except Exception as exc:
+                    logger.warning("全局静默探测调度异常: %s", exc)
+                await asyncio.sleep(SILENT_PROBE_INTERVAL_SEC)
+        except asyncio.CancelledError:
+            logger.info("全局静默探测恢复调度器已停止")
+            raise
+
+    def stop_all_hosting(self) -> None:
+        """优雅停止全局静默探测调度器与全部长连接守护协程"""
+        if self._probe_task is not None and not self._probe_task.done():
+            self._probe_task.cancel()
+            self._probe_task = None
+        for alias in list(self._hosting_tasks.keys()):
+            task = self._hosting_tasks.pop(alias, None)
+            if task and not task.done():
+                task.cancel()
+        for alias, session in list(self._sessions.items()):
+            active_client = session.pop("client", None)
+            session.pop("event_bus", None)
+            if active_client:
+                try:
+                    active_client.abort()
+                except Exception:
+                    pass
+        for alias in list(self._workers.keys()):
+            worker = self._workers.pop(alias, None)
+            if worker:
+                worker.stop()
+        self._subscribers.clear()
+
     def start_all_hosting(self) -> int:
-        """为所有启用托管且处于激活状态的账号拉起长连接常驻守护协程
+        """为所有启用托管且处于激活状态的账号拉起长连接常驻守护协程，并常驻全局静默探测调度器
 
         Returns:
             成功拉起托管的账号数量。
         """
+        # 无论是否有账号立即在线，必须常驻启动静默探测协程，防止重启时全员避让导致永久失联
+        self.ensure_probe_scheduler()
         count = 0
         accounts = self.db.list_accounts()
         for acc in accounts:
-            if acc.enabled and acc.hosting_enabled:
+            if acc.enabled and acc.hosting_enabled and acc.evade_state != "evading":
                 if self.start_hosting(acc.alias):
                     count += 1
+        # 启动瞬间立即执行一次到期静默探测检查，跨重启恢复已过期避让账号
+        self.check_silent_probes()
         logger.info("全员长连接常驻守护就绪，共拉起 %d 个账号的自主托管协程", count)
         return count
 
@@ -474,8 +537,84 @@ class AccountSessionManager:
         logger.info("[%s] 长连接托管已停止", alias)
         return True
 
+    async def _sync_telemetry_only(self, alias: str) -> None:
+        """低频纯只读全景态势同步 (仅执行 query_all，不触发业务发包与开箱)"""
+        lock = self._get_account_lock(alias)
+        async with lock:
+            session = self._sessions.get(alias, {})
+            client = session.get("client")
+            ctx = session.get("context")
+            if not (client and client.context.is_connected and ctx):
+                return
+            try:
+                pdb = self.get_player_db(alias)
+                if pdb:
+                    query_srv = QueryService(client=client, context=ctx, player_db=pdb)
+                    await query_srv.query_all(timeout_sec=3.0)
+                    self.event_bus.publish(
+                        "telemetry_updated",
+                        {"type": "telemetry_updated", "alias": alias, "timestamp": time.time()},
+                    )
+            except Exception as e:
+                logger.debug("[%s] 定时只读态势刷新异常: %s", alias, e)
+
+    def _handle_active_eof(self, alias: str) -> bool:
+        """处理活跃长连接收到的纯 TCP EOF/Reset 断开
+
+        规则：
+        - 系统启用账号 >= 2 且 15 秒滑动窗口内 >= 2 个不同账号收到纯 EOF 时，判定为区服维护/网络闪断：
+          自动回滚窗口内首个被误标为 EOF 避让的账号并恢复重连，当前账号返回 False 走指数退避重连；
+        - 其余单号断开场景维持 ADR-0028 零容忍避让，返回 True 并交由全局静默探测 60 分钟后恢复。
+
+        Returns:
+            True 表示已触发避让并应退出守护协程；False 表示判定为闪断应指数退避重连。
+        """
+        now = time.time()
+        self._recent_eofs = [
+            item for item in self._recent_eofs if (now - item[0]) <= CLUSTER_EOF_WINDOW_SEC
+        ]
+        distinct_aliases = {item[1] for item in self._recent_eofs} | {alias}
+        enabled_count = sum(1 for a in self.db.list_accounts() if a.enabled)
+
+        if enabled_count >= 2 and len(distinct_aliases) >= 2:
+            self._recent_eofs.append((now, alias, False))
+            logger.warning(
+                "[%s] 检测到 %.0fs 内多账号同时 EOF (%s)，判定为区服维护/网络闪断，切换为指数退避重连！",
+                alias,
+                CLUSTER_EOF_WINDOW_SEC,
+                ", ".join(sorted(distinct_aliases)),
+            )
+            rollback_aliases: List[str] = []
+            updated_entries: List[Tuple[float, str, bool]] = []
+            for ts, prev_alias, was_eof_evaded in self._recent_eofs:
+                if was_eof_evaded and prev_alias != alias:
+                    prev_acc = self.db.get_account(prev_alias)
+                    if (
+                        prev_acc
+                        and prev_acc.enabled
+                        and prev_acc.evade_state == "evading"
+                        and "EOF断开" in (prev_acc.evade_reason or "")
+                    ):
+                        rollback_aliases.append(prev_alias)
+                        updated_entries.append((ts, prev_alias, False))
+                        continue
+                updated_entries.append((ts, prev_alias, was_eof_evaded))
+            self._recent_eofs = updated_entries
+            for prev_alias in rollback_aliases:
+                logger.warning("[%s] 因多账号同窗 EOF 判定为闪断，自动回滚防互踢避让并重连！", prev_alias)
+                self.resume_hosting(prev_alias)
+            return False
+
+        self._recent_eofs.append((now, alias, True))
+        logger.warning(
+            "[%s] 检测到活跃托管长连接被服务端主动切断 (EOF/微端登录)，立即触发防互踢避让让位！",
+            alias,
+        )
+        self.trigger_evade(alias, reason="微端/网页端自登让位 (EOF断开)")
+        return True
+
     async def _run_patrol_internal(self, alias: str) -> None:
-        """常驻周期自愈巡检：药园果园收种采摘、练功结算续练、领奖大厅、问灵领奖、更新福利、点金助友、防体力溢出与全景态势"""
+        """常驻周期自愈巡检 (每 30 分钟)：药园果园收种采摘、练功结算续练、领奖大厅、问灵领奖、更新福利、点金助友、防体力溢出与全景态势"""
         lock = self._get_account_lock(alias)
         async with lock:
             session = self._sessions.get(alias, {})
@@ -549,13 +688,8 @@ class AccountSessionManager:
                 finally:
                     ctx.clear_active_task()
 
-                # 9. 背包消耗品与宝箱安全自动使用 (Mod 2: use_only=True, 绝不丢弃存仓)
-                from tasks.routine.item_clean import ItemCleanTask
-                ctx.set_active_task("item_clean")
-                try:
-                    await ItemCleanTask(target_empty=5, force_all=False, use_only=True).execute(client, ctx)
-                finally:
-                    ctx.clear_active_task()
+                # 9. 已移除周期巡检中的无差别背包盲开，避免对未知 type=11 道具高频误发包触发风控
+                #    仅在手动【一键使用】/【一键清空】或日常/扫荡空格不足时按安全策略触发。
 
                 # 10. 体力防溢出自动扫荡 (若当前体力 >= 5 则消耗体力)
                 if ctx.player.power >= 5:
@@ -600,6 +734,7 @@ class AccountSessionManager:
         backoff_idx = 0
         backoff_intervals = [5.0, 15.0, 30.0, 60.0]
         last_patrol_time = time.time()
+        last_telemetry_time = time.time()
         last_routine_day = time.strftime("%Y-%m-%d", time.localtime())
 
         while True:
@@ -611,9 +746,9 @@ class AccountSessionManager:
 
                 if acc.evade_state == "evading":
                     self._sessions.setdefault(alias, {})["connection_status"] = "disconnected"
-                    await asyncio.sleep(5.0)
-                    self.check_silent_probes()
-                    continue
+                    self.ensure_probe_scheduler()
+                    logger.info("[%s] 账号当前处于防互踢避让状态，托管协程退出并交由全局静默探测守护", alias)
+                    break
 
                 account_cfg = AccountConfig(
                     alias=acc.alias,
@@ -627,7 +762,7 @@ class AccountSessionManager:
                     platform=acc.platform,
                 )
 
-                creds = WebAuthFetcher.resolve_credentials(account_cfg)
+                creds = await asyncio.to_thread(WebAuthFetcher.resolve_credentials, account_cfg)
                 if not creds:
                     delay = backoff_intervals[min(backoff_idx, len(backoff_intervals) - 1)]
                     backoff_idx += 1
@@ -681,8 +816,9 @@ class AccountSessionManager:
                     await asyncio.sleep(delay)
                     continue
 
-                # 成功连入，重置退避
+                # 成功连入，重置退避并清理该账号在闪断滑动窗口中的旧 EOF 记录
                 backoff_idx = 0
+                self._recent_eofs = [item for item in self._recent_eofs if item[1] != alias]
 
                 # 登记会话
                 self._sessions.setdefault(alias, {})
@@ -725,6 +861,7 @@ class AccountSessionManager:
                     player_db=pdb,
                     player_id=ctx.player.player_id,
                     context=ctx,
+                    egress_trace_provider=client.get_recent_egress,
                 )
                 subscriber.attach_to_event_bus(session_bus)
                 self._subscribers[alias] = subscriber
@@ -786,18 +923,25 @@ class AccountSessionManager:
                         except Exception as tr_err:
                             logger.warning("[%s] 跨天流水线启动异常: %s", alias, tr_err)
 
-                    # 3. 中频巡检轨：默认每 3 分钟 (180 秒) 自动巡检药园/助友/防体力溢出/全景态势同步
-                    elif now - last_patrol_time >= 180.0:
+                    # 3. 中频业务巡检轨：恢复为每 30 分钟 (1800s) 执行业务巡检；仅低频 (180s) 执行纯只读态势刷新
+                    elif now - last_patrol_time >= PATROL_INTERVAL_SEC:
                         last_patrol_time = now
-                        logger.info("[%s] 触发常驻周期巡检 (药园收获补种 / 帮派助友 / 防体力溢出 / 全景态势同步)...", alias)
+                        last_telemetry_time = now
+                        logger.info("[%s] 触发常驻 30 分钟业务巡检 (药园果园 / 练功续练 / 领奖 / 问灵 / 助友 / 防体力溢出)...", alias)
                         try:
                             loop = asyncio.get_running_loop()
                             loop.create_task(self._run_patrol_internal(alias))
                         except Exception as pt_err:
                             logger.warning("[%s] 周期巡检启动异常: %s", alias, pt_err)
+                    elif now - last_telemetry_time >= TELEMETRY_INTERVAL_SEC:
+                        last_telemetry_time = now
+                        try:
+                            loop = asyncio.get_running_loop()
+                            loop.create_task(self._sync_telemetry_only(alias))
+                        except Exception as t_err:
+                            logger.debug("[%s] 只读态势定时刷新启动异常: %s", alias, t_err)
 
                     await asyncio.sleep(15.0)
-                    self.check_silent_probes()
 
                 self._sessions[alias]["connection_status"] = "disconnected"
                 self._sessions[alias].pop("client", None)
@@ -812,17 +956,23 @@ class AccountSessionManager:
                     {"type": "ACCOUNT_DISCONNECTED", "alias": alias, "timestamp": time.time()},
                 )
 
-                # 4. 活跃长连接被服务端主动切断 (EOF/Reset)：
-                # 在神仙道网关单点登录机制下，此现象 100% 代表玩家已在官方微端/浏览器自登顶号！
-                # 必须严格遵循防互踢避让准则，立即触发让位并切断常驻重试协程，坚决不与玩家抢号！
+                # 4. 活跃长连接被服务端主动切断 (EOF/Reset)：按单号避让与多号闪断分流决策
                 acc_now = self.db.get_account(alias)
                 if acc_now and acc_now.hosting_enabled and acc_now.enabled and acc_now.evade_state != "evading":
-                    logger.warning(
-                        "[%s] 检测到活跃托管长连接被服务端主动切断 (EOF/微端登录)，立即触发防互踢避让让位！",
-                        alias,
+                    should_evade = self._handle_active_eof(alias)
+                    if should_evade:
+                        break
+                    # 判定为多账号同窗维护/网络闪断：走指数退避自愈重连
+                    delay = backoff_intervals[min(backoff_idx, len(backoff_intervals) - 1)]
+                    backoff_idx += 1
+                    self._sessions.setdefault(alias, {})["connection_status"] = "connecting"
+                    self.event_bus.publish(
+                        "ACCOUNT_CONNECTING",
+                        {"type": "ACCOUNT_CONNECTING", "alias": alias, "timestamp": time.time()},
                     )
-                    self.trigger_evade(alias, reason="微端/网页端自登让位 (EOF断开)")
-                    break
+                    logger.info("[%s] 闪断指数退避 %.1f 秒后尝试自动重连...", alias, delay)
+                    await asyncio.sleep(delay)
+                    continue
 
             except asyncio.CancelledError:
                 logger.info("[%s] 托管工作协程安全取消", alias)
@@ -857,16 +1007,23 @@ class AccountSessionManager:
             probe_delay_sec: 静默探测冷却时长 (秒)。
         """
         now = time.time()
-        # 0. 避让联动关停长连接托管开关，保证界面行为与物理状态严格一致
+        probe_at = now + probe_delay_sec
+        # 0. 避让联动关停长连接托管开关，并将避让原因与探测到期时间持久化至 SQLite
         self.db.set_hosting_state(alias, False)
-        self.db.set_evade_state(alias, evade_state="evading", evade_since=now)
+        self.db.set_evade_state(
+            alias,
+            evade_state="evading",
+            evade_since=now,
+            evade_reason=reason,
+            evade_probe_at=probe_at,
+        )
 
         if alias not in self._sessions:
             self._sessions[alias] = {}
         self._sessions[alias]["hosting_enabled"] = False
         self._sessions[alias]["connection_status"] = "disconnected"
         self._sessions[alias]["evade_reason"] = reason
-        self._sessions[alias]["evade_probe_at"] = now + probe_delay_sec
+        self._sessions[alias]["evade_probe_at"] = probe_at
 
         # 1. 若存在活跃 client，底层通过 transport.abort() 瞬间强杀以释放网关会话
         active_client = self._sessions[alias].pop("client", None)
@@ -884,11 +1041,18 @@ class AccountSessionManager:
 
         # 2. 立即取消当前常驻守护协程，杜绝后台重试与抢线
         if alias in self._hosting_tasks and not self._hosting_tasks[alias].done():
-            self._hosting_tasks[alias].cancel()
-            self._hosting_tasks.pop(alias, None)
+            current = None
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                pass
+            target_task = self._hosting_tasks.pop(alias)
+            if target_task is not current:
+                target_task.cancel()
 
-        # 调度静默探测
-        self._silent_probes[alias] = now + probe_delay_sec
+        # 调度全局持久化静默探测
+        self._silent_probes[alias] = probe_at
+        self.ensure_probe_scheduler()
 
         self.event_bus.publish(
             "ACCOUNT_EVADED",
@@ -896,6 +1060,7 @@ class AccountSessionManager:
                 "type": "ACCOUNT_EVADED",
                 "alias": alias,
                 "reason": reason,
+                "evade_probe_at": probe_at,
                 "timestamp": now,
                 "probe_delay_sec": probe_delay_sec,
             },
@@ -946,6 +1111,8 @@ class AccountSessionManager:
         self._sessions[alias]["hosting_enabled"] = True
         self._sessions[alias]["connection_status"] = "connecting"
         self._sessions[alias]["evade_state"] = "none"
+        self._sessions[alias]["evade_reason"] = ""
+        self._sessions[alias]["evade_probe_at"] = 0.0
 
         # 2. 重新建立长连接托管
         if acc.enabled:
@@ -997,23 +1164,36 @@ class AccountSessionManager:
         return count
 
     def check_silent_probes(self) -> List[str]:
-        """轮询并执行到达冷却时间的静默探测自愈
+        """轮询 SQLite 中所有已到达静默探测冷却时间的避让账号并自动恢复托管
 
         Returns:
             自愈恢复托管的账号别名列表。
         """
         now = time.time()
-        resumed: List[str] = []
-        due_aliases = [
-            alias
-            for alias, due_time in list(self._silent_probes.items())
-            if now >= due_time
-        ]
+        due_aliases: List[str] = []
+        seen = set()
 
+        for acc in self.db.list_accounts():
+            if not acc.enabled or acc.evade_state != "evading":
+                continue
+            due_time = (
+                acc.evade_probe_at
+                or self._silent_probes.get(acc.alias, 0.0)
+                or (acc.evade_since + DEFAULT_PROBE_DELAY_SEC if acc.evade_since > 0 else 0.0)
+            )
+            if due_time > 0 and now >= due_time:
+                due_aliases.append(acc.alias)
+                seen.add(acc.alias)
+
+        for alias, due_time in list(self._silent_probes.items()):
+            if alias not in seen and due_time > 0 and now >= due_time:
+                due_aliases.append(alias)
+
+        resumed: List[str] = []
         for alias in due_aliases:
-            logger.info("[%s] 静默探测冷却已满，正在探测玩家游戏会话...", alias)
-            self.resume_hosting(alias)
-            resumed.append(alias)
+            logger.info("[%s] 静默探测冷却已满，正在恢复托管并探测玩家游戏会话...", alias)
+            if self.resume_hosting(alias):
+                resumed.append(alias)
 
         return resumed
 
@@ -1149,7 +1329,7 @@ class AccountSessionManager:
                             enabled=acc.enabled,
                             platform=acc.platform,
                         )
-                        creds = WebAuthFetcher.resolve_credentials(account_cfg)
+                        creds = await asyncio.to_thread(WebAuthFetcher.resolve_credentials, account_cfg)
                         if not creds:
                             self.event_bus.publish(
                                 "routine_step",
@@ -1229,6 +1409,7 @@ class AccountSessionManager:
                             player_db=pdb,
                             player_id=ctx.player.player_id,
                             context=ctx,
+                            egress_trace_provider=client.get_recent_egress,
                         )
                         temp_subscriber.attach_to_event_bus(routine_bus)
 
@@ -1437,7 +1618,7 @@ class AccountSessionManager:
                         enabled=acc.enabled,
                         platform=acc.platform,
                     )
-                    creds = WebAuthFetcher.resolve_credentials(account_cfg)
+                    creds = await asyncio.to_thread(WebAuthFetcher.resolve_credentials, account_cfg)
                     if not creds:
                         return {"success": False, "message": "无法解析账号凭据或缺少关键认证信息"}
 
@@ -1467,6 +1648,7 @@ class AccountSessionManager:
                         player_db=pdb,
                         player_id=ctx.player.player_id,
                         context=ctx,
+                        egress_trace_provider=client.get_recent_egress,
                     )
                     temp_subscriber.attach_to_event_bus(sync_bus)
 

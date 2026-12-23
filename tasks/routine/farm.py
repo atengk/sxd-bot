@@ -96,6 +96,9 @@ class FarmTask(BaseTask):
                     logger.info("已同步经典药园土地: 共 %d 块, 可用仙露: %d 滴", len(c_lands), dew_count)
 
                     # 1.1 成熟作物一键单倍安全收获 (Mod 13, Act 6: harvest(farmland_id, is_double=0))
+                    # 若首块收获即超时，立即熔断本轮经典收获循环，避免连续 N×2s 阻塞与误发包
+                    logger.debug("经典药园土地状态摘要: %s", c_lands)
+                    harvest_timeout_hit = False
                     for cl in c_lands:
                         lid = cl["farmland_id"]
                         if cl["is_plant"] != 0 and cl["grow_time"] <= 0:
@@ -106,8 +109,14 @@ class FarmTask(BaseTask):
                                     harvested_count += 1
                                     cl["is_plant"] = 0  # 收获后地块重置为空闲
                                     logger.info("经典药园土地 #%d 仙草成功收获！", lid)
+                            except TimeoutError:
+                                harvest_timeout_hit = True
+                                logger.info("经典药园土地 #%d 收获应答超时，熔断本轮其余地块收获重试 (grow_time=%s)", lid, cl.get("grow_time"))
+                                break
                             except Exception as e:
                                 logger.debug("经典药园土地 #%d 收获异常: %s", lid, e)
+                    if harvest_timeout_hit:
+                        logger.debug("已熔断本轮经典药园收获尝试，继续执行新版药园巡检")
 
                     # 1.2 仙露土地品阶安全巡检升级 (Mod 13, Act 15 预检 + Act 16 升级)
                     if dew_count > 0:
@@ -245,20 +254,8 @@ class FarmTask(BaseTask):
         except Exception as exc:
             logger.debug("仙令礼包巡检跳过: %s", exc)
 
-        try:
-            req_tree_info = PacketBuilder(mod=13, act=12).build()
-            resp_tree_info = await client.request(req_tree_info, timeout_sec=2.0)
-            if resp_tree_info and len(resp_tree_info) >= 16:
-                t_reader = ByteArrayReader(resp_tree_info)
-                used_t = t_reader.read_int32()
-                free_t = t_reader.read_int32()
-                if free_t > used_t:
-                    req_tb = PacketBuilder(mod=13, act=13).build()
-                    resp_tb = await client.request(req_tb, timeout_sec=2.0)
-                    if resp_tb and len(resp_tb) >= 1 and resp_tb[0] in (0, 8):
-                        logger.info("果园摇钱树免费次数摇奖成功！")
-        except Exception as exc:
-            logger.debug("果园摇钱树免费次数巡检跳过: %s", exc)
+        # 注：摇钱树 (Mod 13, Act 12/13) 已统一收口至 money_tree.py 严格校验 ingot_cost == 0，
+        # 此处不再重复发包，杜绝字段语义相反导致误扣元宝。
 
         summary = (
             f"药园与果园全域巡检完成: 仙草收获 {harvested_count} 块, 补种 {planted_count} 块 ({plant_type_desc}), "

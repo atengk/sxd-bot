@@ -6,6 +6,7 @@
 @since 2026-10-16
 """
 
+import asyncio
 import logging
 from typing import List, Dict, Any, Optional
 
@@ -191,7 +192,7 @@ async def test_account_login(req: AccountTestLoginReq, request: Request) -> Dict
         server_port=req.server_port,
     )
     try:
-        creds = WebAuthFetcher.resolve_credentials(acc)
+        creds = await asyncio.to_thread(WebAuthFetcher.resolve_credentials, acc)
         if creds and creds.hash_code:
             return {
                 "success": True,

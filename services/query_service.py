@@ -272,10 +272,12 @@ class QueryService:
         boxes_dto: List[AssistantLivenessBoxDTO] = []
         current_liveness = 0
 
+        raw_payload_hex = ""
         try:
             req_pkt = AssistantInfoReq()
             resp_bytes = await self.client.request(req_pkt, timeout_sec=timeout_sec)
             if resp_bytes:
+                raw_payload_hex = resp_bytes.hex()
                 resp = AssistantInfoResp.decode(resp_bytes)
                 for it in resp.items:
                     name = AssistantItemManifest.get(it.item_id, f"未知玩法 #{it.item_id}")
@@ -314,10 +316,13 @@ class QueryService:
         # 即查即存：持久化写入本地 SQLite tb_module_state 表 (module_id=52, state_key="assistant_info")
         if self.player_db:
             try:
+                payload_dict = dto.to_dict()
+                if raw_payload_hex:
+                    payload_dict["raw_payload_hex"] = raw_payload_hex
                 rec = ModuleStateRecord(
                     module_id=52,
                     state_key="assistant_info",
-                    payload=dto.to_dict(),
+                    payload=payload_dict,
                 )
                 self.player_db.set_module_state(rec)
                 logger.debug("小助手日常快照已成功持久化至本地 SQLite (items_count=%d)", len(items_dto))

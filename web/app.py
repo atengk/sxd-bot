@@ -117,7 +117,10 @@ def create_app(
     from web.routes.routines import router as routines_router
     from web.routes.events import router as events_router
     from web.routes.telemetry import router as telemetry_router
-    from web.logging_bridge import attach_log_bridge
+    from web.logging_bridge import attach_log_bridge, detach_log_bridge, install_uvicorn_token_filter
+
+    # 幂等挂载 uvicorn 访问日志口令脱敏过滤器，杜绝 ?token= 明文落盘
+    install_uvicorn_token_filter()
 
     app = FastAPI(
         title="神仙道无头协议自动化控制台",
@@ -133,19 +136,28 @@ def create_app(
         else AccountSessionManager(db=app.state.db)
     )
 
-    # 挂载受管日志桥接器至当前 session_manager 的 event_bus (防范日志风暴，限定业务日志器)
+    # 挂载受管日志桥接器至 root logger，统一捕获业务模块日志并自动过滤噪声与脱敏
     if hasattr(app.state.session_manager, "event_bus"):
         app.state.log_bridge = attach_log_bridge(
             app.state.session_manager.event_bus,
-            logger_name="sxd_bot",
+            logger_name=None,
         )
 
-    # 启动钩子：服务启动自动拉起全量启用账号的长连接常驻自愈守护
+    # 启动钩子：服务启动自动拉起全量启用账号的长连接常驻自愈守护与全局静默探测协程
     @app.on_event("startup")
     async def on_startup() -> None:
         sm = getattr(app.state, "session_manager", None)
         if sm and hasattr(sm, "start_all_hosting"):
             sm.start_all_hosting()
+
+    @app.on_event("shutdown")
+    async def on_shutdown() -> None:
+        log_bridge = getattr(app.state, "log_bridge", None)
+        if log_bridge is not None:
+            detach_log_bridge(log_bridge, logger_name=None)
+        sm = getattr(app.state, "session_manager", None)
+        if sm and hasattr(sm, "stop_all_hosting"):
+            sm.stop_all_hosting()
 
     # 1. 注册健康检查探针 (无需鉴权)
     @app.get("/api/health", tags=["System"])

@@ -29,6 +29,16 @@ class PeachAndPetTask(BaseTask):
     name = "PeachAndPetTask"
     interval_sec = 0.0  # 单次日常巡检
 
+    def __init__(self, enable_pet_feed: bool = False) -> None:
+        """初始化仙桃与神龙任务
+
+        Args:
+            enable_pet_feed: 是否显式允许调用神龙培养 (Mod 48 Act 2)。
+                线上审计显示小号存在规律 -2/-4/-6 元宝递增扣费，核实免费条件前默认跳过。
+        """
+        super().__init__()
+        self.enable_pet_feed = enable_pet_feed
+
     async def execute(self, client: SXDClient, ctx: GameContext) -> TaskResult:
         logger.info("开始执行每日齐天大圣摘仙桃与神龙培养巡检流水线...")
 
@@ -83,17 +93,21 @@ class PeachAndPetTask(BaseTask):
         except Exception as exc:
             logger.info("执行批量摘仙桃跳过: %s", exc)
 
-        # 4. 每日帮派神龙培养与喂养 (Mod 48, Act 2: feed_pet_animal，严格免费/铜钱档位 feed_type=0，零元宝)
-        try:
-            req_pet = PacketBuilder(mod=48, act=2).write_uint8(0).build()
-            resp_pet = await client.request(req_pet, timeout_sec=1.5)
-            if len(resp_pet) > 0 and resp_pet[0] == 0:
-                pet_fed = True
-                logger.info("神龙日常培养拜祭成功！帮派活跃度与声望已提升 (零元宝)")
-            elif len(resp_pet) > 0:
-                logger.info("神龙日常培养响应状态码: %d", resp_pet[0])
-        except Exception as exc:
-            logger.debug("神龙今日已完成培养或无需重复喂养: %s", exc)
+        # 4. 每日帮派神龙培养 (Mod 48, Act 2: feed_pet_animal)
+        # 线上小号 tb_audit_log 存在 26 条 -2/-4/-6 递增扣费高度关联本阶段，默认跳过并交由出站防火墙硬拦截
+        if self.enable_pet_feed:
+            try:
+                req_pet = PacketBuilder(mod=48, act=2).write_uint8(0).build()
+                resp_pet = await client.request(req_pet, timeout_sec=1.5)
+                if len(resp_pet) > 0 and resp_pet[0] == 0:
+                    pet_fed = True
+                    logger.info("神龙日常培养拜祭成功！帮派活跃度与声望已提升")
+                elif len(resp_pet) > 0:
+                    logger.info("神龙日常培养响应状态码: %d", resp_pet[0])
+            except Exception as exc:
+                logger.debug("神龙培养跳过或被防火墙拦截: %s", exc)
+        else:
+            logger.debug("已按零元宝保守策略跳过神龙培养发包 (Mod 48, Act 2)")
 
         if peaches_harvested > 0 or exp_gained > 0 or pet_fed:
             msg = f"仙桃与神龙流水线完成: 摘取高阶仙桃产出经验={exp_gained}, 神龙培养状态={'已完成' if pet_fed else '未更新'}"

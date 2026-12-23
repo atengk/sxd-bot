@@ -37,10 +37,12 @@ class PracticeTask(BaseTask):
         try:
             # 1. 查询现代练功修行系统累积经验与灵气 (Mod 584, Act 1: get_practice_info)
             from protocol.packet import ByteArrayReader
+            modern_ok = False
             try:
                 req_info = PacketBuilder(mod=584, act=1).build()
                 resp_info = await client.request(req_info, timeout_sec=2.5)
                 if resp_info and len(resp_info) >= 20:
+                    modern_ok = True
                     reader = ByteArrayReader(resp_info)
                     status = reader.read_uint8()
                     aura_cnt = reader.read_uint16() if reader.remaining >= 2 else 0
@@ -89,24 +91,25 @@ class PracticeTask(BaseTask):
             except Exception as e:
                 logger.debug("一键领取练功经验跳过: %s", e)
 
-            # 4. 兼容性旧版打坐经验查询签收 (Mod 0, Act 37/38)
-            try:
-                req_data = PacketBuilder(mod=0, act=37).build()
-                resp_data = await client.request(req_data, timeout_sec=1.5)
-                if resp_data and len(resp_data) >= 20:
-                    r0 = ByteArrayReader(resp_data)
-                    r0.read_int16()
-                    r0.read_int16()
-                    r0.read_int32()
-                    r0.read_int32()
-                    old_exp = r0.read_int64() if r0.remaining >= 8 else 0
-                    if old_exp > 0:
-                        req_finish = PacketBuilder(mod=0, act=38).build()
-                        await client.send_packet(req_finish)
-                        claimed_exp += old_exp
-                        logger.info("已签收城镇打坐修行经验: +%d 经验", old_exp)
-            except Exception:
-                pass
+            # 4. 仅当现代练功 (Mod 584) 不可用时才回退探测旧版打坐数据 (Mod 0, Act 37/38)，消除常态无效超时
+            if not modern_ok:
+                try:
+                    req_data = PacketBuilder(mod=0, act=37).build()
+                    resp_data = await client.request(req_data, timeout_sec=1.5)
+                    if resp_data and len(resp_data) >= 20:
+                        r0 = ByteArrayReader(resp_data)
+                        r0.read_int16()
+                        r0.read_int16()
+                        r0.read_int32()
+                        r0.read_int32()
+                        old_exp = r0.read_int64() if r0.remaining >= 8 else 0
+                        if old_exp > 0:
+                            req_finish = PacketBuilder(mod=0, act=38).build()
+                            await client.send_packet(req_finish)
+                            claimed_exp += old_exp
+                            logger.info("已签收城镇打坐修行经验: +%d 经验", old_exp)
+                except Exception:
+                    pass
 
             # 5. 发送角色打坐练功指令无缝续练 (Mod 0, Act 36: start_practice)
             req_practice = PacketBuilder(mod=0, act=36).build()

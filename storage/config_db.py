@@ -86,6 +86,8 @@ class AccountRecord:
     hosting_enabled: bool = True
     evade_state: str = "none"  # "none" | "evading"
     evade_since: float = 0.0
+    evade_reason: str = ""
+    evade_probe_at: float = 0.0
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -204,6 +206,8 @@ class ConfigDatabase:
                     hosting_enabled INTEGER NOT NULL DEFAULT 1,
                     evade_state TEXT NOT NULL DEFAULT 'none',
                     evade_since REAL NOT NULL DEFAULT 0.0,
+                    evade_reason TEXT NOT NULL DEFAULT '',
+                    evade_probe_at REAL NOT NULL DEFAULT 0.0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -233,8 +237,27 @@ class ConfigDatabase:
             except sqlite3.OperationalError:
                 pass
             try:
-                # 迁移升级：若存量已启用账号存在 hosting_enabled 为 0 的，默认全量置为 1 开启长连接
-                conn.execute("UPDATE tb_accounts SET hosting_enabled = 1 WHERE enabled = 1 AND hosting_enabled = 0;")
+                conn.execute("ALTER TABLE tb_accounts ADD COLUMN evade_reason TEXT NOT NULL DEFAULT '';")
+            except sqlite3.OperationalError:
+                pass
+            try:
+                conn.execute("ALTER TABLE tb_accounts ADD COLUMN evade_probe_at REAL NOT NULL DEFAULT 0.0;")
+            except sqlite3.OperationalError:
+                pass
+            try:
+                # 仅在首次升级时迁移历史存量账号，严禁覆盖避让中账号或每次重启重置用户手动关闭的托管开关
+                migrated = conn.execute(
+                    "SELECT value FROM tb_system_settings WHERE key = 'migration_default_hosting_v1';"
+                ).fetchone()
+                if not migrated:
+                    conn.execute(
+                        "UPDATE tb_accounts SET hosting_enabled = 1 "
+                        "WHERE enabled = 1 AND hosting_enabled = 0 AND evade_state != 'evading';"
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO tb_system_settings (key, value, updated_at) VALUES (?, ?, ?);",
+                        ("migration_default_hosting_v1", "1", time.time()),
+                    )
             except sqlite3.OperationalError:
                 pass
             conn.commit()
@@ -335,8 +358,8 @@ class ConfigDatabase:
                     INSERT INTO tb_accounts (
                         alias, platform, username, password, server, server_id,
                         server_host, server_port, player_id, enabled, hosting_enabled,
-                        evade_state, evade_since, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        evade_state, evade_since, evade_reason, evade_probe_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         account.alias,
@@ -352,6 +375,8 @@ class ConfigDatabase:
                         1 if account.hosting_enabled else 0,
                         account.evade_state,
                         account.evade_since,
+                        account.evade_reason or "",
+                        float(account.evade_probe_at or 0.0),
                         created_at,
                         updated_at,
                     ),
@@ -441,6 +466,8 @@ class ConfigDatabase:
                     hosting_enabled = ?,
                     evade_state = ?,
                     evade_since = ?,
+                    evade_reason = ?,
+                    evade_probe_at = ?,
                     updated_at = ?
                 WHERE alias = ?;
                 """,
@@ -457,6 +484,8 @@ class ConfigDatabase:
                     1 if account.hosting_enabled else 0,
                     account.evade_state,
                     account.evade_since,
+                    account.evade_reason or "",
+                    float(account.evade_probe_at or 0.0),
                     now,
                     account.alias,
                 ),
@@ -566,19 +595,30 @@ class ConfigDatabase:
         alias: str,
         evade_state: str,
         evade_since: Optional[float] = None,
+        evade_reason: Optional[str] = None,
+        evade_probe_at: Optional[float] = None,
     ) -> bool:
-        """更新防互踢避让状态
+        """更新防互踢避让状态并持久化原因与静默探测到期时间
 
         Args:
             alias: 账号别名。
             evade_state: 状态值 ("none" | "evading")。
             evade_since: 避让开始时间戳（若未指定且状态为 evading 则取当前时间）。
+            evade_reason: 避让原因（解除避让时自动清空）。
+            evade_probe_at: 静默探测到期时间戳（解除避让时自动归零）。
 
         Returns:
             是否更新成功。
         """
         now = time.time()
-        since = evade_since if evade_since is not None else (now if evade_state == "evading" else 0.0)
+        if evade_state == "evading":
+            since = evade_since if evade_since is not None else now
+            reason = evade_reason if evade_reason is not None else ""
+            probe_at = float(evade_probe_at) if evade_probe_at is not None else 0.0
+        else:
+            since = evade_since if evade_since is not None else 0.0
+            reason = ""
+            probe_at = 0.0
 
         with self.connect() as conn:
             cursor = conn.cursor()
@@ -587,10 +627,12 @@ class ConfigDatabase:
                 UPDATE tb_accounts SET
                     evade_state = ?,
                     evade_since = ?,
+                    evade_reason = ?,
+                    evade_probe_at = ?,
                     updated_at = ?
                 WHERE alias = ?;
                 """,
-                (evade_state, since, now, alias),
+                (evade_state, since, reason, probe_at, now, alias),
             )
             conn.commit()
             return cursor.rowcount > 0
@@ -759,6 +801,8 @@ class ConfigDatabase:
             hosting_enabled=bool(row["hosting_enabled"]),
             evade_state=row["evade_state"],
             evade_since=row["evade_since"],
+            evade_reason=row["evade_reason"] if "evade_reason" in row.keys() and row["evade_reason"] else "",
+            evade_probe_at=float(row["evade_probe_at"]) if "evade_probe_at" in row.keys() and row["evade_probe_at"] else 0.0,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )

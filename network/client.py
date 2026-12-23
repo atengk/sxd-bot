@@ -7,10 +7,11 @@
 """
 
 import asyncio
+from collections import deque
 import logging
 import struct
 import time
-from typing import Optional, Dict, List, Tuple
+from typing import Any, Deque, Optional, Dict, List, Tuple
 from core.context import GameContext
 from core.events import EventBus
 from core.security import IngotFirewall, IngotSecurityException
@@ -38,6 +39,12 @@ class SXDClient:
         self._read_task: Optional[asyncio.Task] = None
         self._request_lock = asyncio.Lock()
         self._pending_futures: Dict[Tuple[int, int], List[asyncio.Future]] = {}
+        # 保留最近 10 条实际出站封包轨迹，用于事后元宝差额审计取证
+        self._recent_egress: Deque[Dict[str, Any]] = deque(maxlen=10)
+
+    def get_recent_egress(self) -> List[Dict[str, Any]]:
+        """获取最近 10 条已实际下发的出站封包快照"""
+        return list(self._recent_egress)
 
     async def connect(self, host: str, port: int, timeout_sec: float = 8.0) -> bool:
         """建立至目标游戏服务端的 TCP 异步长连接
@@ -152,6 +159,15 @@ class SXDClient:
         # 2. 写入底层套接字并刷新缓冲
         frame_bytes = packet.to_network_frame()
         self._writer.write(frame_bytes)
+        payload_bytes = frame_bytes[8:] if len(frame_bytes) >= 8 else b""
+        self._recent_egress.append(
+            {
+                "mod": packet.mod,
+                "act": packet.act,
+                "payload_hex": payload_bytes[:32].hex(),
+                "ts": round(time.time(), 3),
+            }
+        )
         await self._writer.drain()
         logger.debug("已发送网络帧 [Mod=%d, Act=%d], 长度=%d", packet.mod, packet.act, len(frame_bytes))
 

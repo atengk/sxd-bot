@@ -46,10 +46,9 @@ class IngotFirewall:
         (0, 5): "元宝购买体力",
         # Mod 2: 物品/背包
         (2, 54): "元宝开启背包格子",
-        # Mod 13: 药园/招财
+        # Mod 13: 药园/招财 (注: Mod 13 Act 25 字典确认为 Farm.harvest_new，非元宝动作)
         (13, 3): "仙府药园元宝开垦红土地",
         (13, 8): "仙府药园元宝清除CD",
-        (13, 25): "仙府药园元宝招财神符",
         # Mod 20: 角色
         (20, 4): "元宝购买体力",
         # Mod 21: 仙履奇缘
@@ -77,6 +76,8 @@ class IngotFirewall:
         (40, 6): "仙桃召唤白猿(100元宝)",
         # Mod 41: 帮派祭神
         (41, 2): "帮派祭神元宝上香",
+        # Mod 48: 神龙培养 (小号审计存在规律 -2/-4/-6 递增扣费，未核实免费前默认全量拦截)
+        (48, 2): "神龙培养(待核实免费条件，默认阻断)",
     }
 
     @classmethod
@@ -120,16 +121,6 @@ class IngotFirewall:
                     action_name = f"帮派祭神元宝上香(档位={incense_type})"
                     if not effective_allow:
                         reason = f"出站防火墙拦截高危元宝操作: {action_name} [Mod=41, Act=1] 未获显式授权"
-                        return False, action_name, reason
-
-        # Mod 48, Act 2: 神龙培养 (0=普通/铜钱, 1/2=元宝培养)
-        if mod == 48 and act == 2:
-            if len(payload) >= 1:
-                feed_type = payload[0]
-                if feed_type != 0:
-                    action_name = f"神龙元宝培养(feed_type={feed_type})"
-                    if not effective_allow:
-                        reason = f"出站防火墙拦截高危元宝操作: {action_name} [Mod=48, Act=2] 未获显式授权"
                         return False, action_name, reason
 
         # Mod 24, Act 7: 世界Boss鼓舞 (1=阅历鼓舞, 2=元宝鼓舞)

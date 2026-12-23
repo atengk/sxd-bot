@@ -67,11 +67,16 @@ class FarmGetFarmlandinfoListReq(BasePacket):
 class FarmGetFarmlandinfoListResp(BasePacket):
     """Farm.get_farmlandinfo_list 应答封包 (Mod 13, Act 0)"""
 
-    field_0: Tuple[int, int, str, str, int, int, int, int, int, int, int, int, int]
+    field_0: List[Tuple[int, int, str, str, int, int, int, int, int, int, int, int, int]]
     field_1: int
     field_2: int
 
-    def __init__(self, field_0: Tuple[int, int, str, str, int, int, int, int, int, int, int, int, int], field_1: int, field_2: int) -> None:
+    def __init__(
+        self,
+        field_0: List[Tuple[int, int, str, str, int, int, int, int, int, int, int, int, int]],
+        field_1: int,
+        field_2: int,
+    ) -> None:
         super().__init__(mod=13, act=0)
         self.field_0 = field_0
         self.field_1 = field_1
@@ -79,10 +84,22 @@ class FarmGetFarmlandinfoListResp(BasePacket):
 
     def encode_payload(self) -> bytes:
         writer = ByteArrayWriter()
-        # 写入动态列表 field_0 (元素数 + 记录项)
+        # 写入动态列表 field_0 (对齐官方 13 字段二进制结构，禁用 read_json/write_json)
         writer.write_uint16(len(self.field_0))
         for item_0 in self.field_0:
-            writer.write_json(item_0)
+            writer.write_int32(int(item_0[0]))
+            writer.write_int32(int(item_0[1]))
+            writer.write_utf(str(item_0[2]))
+            writer.write_utf(str(item_0[3]))
+            writer.write_int32(int(item_0[4]))
+            writer.write_int64(int(item_0[5]))
+            writer.write_int64(int(item_0[6]))
+            writer.write_int32(int(item_0[7]))
+            writer.write_int32(int(item_0[8]))
+            writer.write_int32(int(item_0[9]))
+            writer.write_uint8(int(item_0[10]))
+            writer.write_uint8(int(item_0[11]))
+            writer.write_int8(int(item_0[12]))
         writer.write_int32(self.field_1)
         writer.write_int32(self.field_2)
         return writer.to_bytes()
@@ -90,13 +107,28 @@ class FarmGetFarmlandinfoListResp(BasePacket):
     @classmethod
     def decode(cls, data: bytes) -> "FarmGetFarmlandinfoListResp":
         reader = ByteArrayReader(data)
-        # 读取动态列表 f_0
+        # 按官方 Mod_Farm_Base.get_farmlandinfo_list 二进制契约逐字段解析
         cnt_0 = reader.read_uint16() if reader.remaining >= 2 else 0
-        f_0 = []
+        f_0: List[Tuple[int, int, str, str, int, int, int, int, int, int, int, int, int]] = []
         for _ in range(cnt_0):
-            f_0.append(reader.read_json())
-        f_1 = reader.read_int32()
-        f_2 = reader.read_int32()
+            if reader.remaining < 8:
+                break
+            lid = reader.read_int32()
+            rid = reader.read_int32()
+            rname = reader.read_utf() if reader.remaining >= 2 else ""
+            hname = reader.read_utf() if reader.remaining >= 2 else ""
+            htype = reader.read_int32() if reader.remaining >= 4 else 0
+            hexp = reader.read_int64() if reader.remaining >= 8 else 0
+            hcoin = reader.read_int64() if reader.remaining >= 8 else 0
+            grow_time = reader.read_int32() if reader.remaining >= 4 else 0
+            plant_time = reader.read_int32() if reader.remaining >= 4 else 0
+            star = reader.read_int32() if reader.remaining >= 4 else 0
+            is_plant = reader.read_uint8() if reader.remaining >= 1 else 0
+            level = reader.read_uint8() if reader.remaining >= 1 else 0
+            is_double = reader.read_int8() if reader.remaining >= 1 else 0
+            f_0.append((lid, rid, rname, hname, htype, hexp, hcoin, grow_time, plant_time, star, is_plant, level, is_double))
+        f_1 = reader.read_int32() if reader.remaining >= 4 else 0
+        f_2 = reader.read_int32() if reader.remaining >= 4 else 0
         return cls(f_0, f_1, f_2)
 
 @dataclass
